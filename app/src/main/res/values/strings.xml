@@ -1,3 +1,5 @@
 <resources>
     <string name="app_name">Screen Time</string>
+    <string name="accessibility_service_description">Enables instant app blocking, strict-mode tamper protection in Settings, and website blocking in browsers. Nothing leaves your phone.</string>
+    <string name="widget_description">Shows your current focus status, today\'s screen time, and a quick-start Focus button.</string>
 </resources>

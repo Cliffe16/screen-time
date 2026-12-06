@@ -20,6 +20,11 @@ class RulesTest {
         assertFalse(Rules.scheduleActive(s, tue, 12 * 60))
     }
 
+    @Test fun disabledScheduleNeverActive() {
+        val s = Schedule("s", 9 * 60, 17 * 60, setOf(mon), enabled = false)
+        assertFalse(Rules.scheduleActive(s, mon, 12 * 60))
+    }
+
     @Test fun overnightWindowBelongsToStartDay() {
         val s = Schedule("s", 22 * 60, 7 * 60, setOf(mon))
         assertTrue(Rules.scheduleActive(s, mon, 23 * 60))
@@ -41,10 +46,20 @@ class RulesTest {
     }
 
     @Test fun sessionEndsAndScheduleTakesOver() {
-        val st = State(selected = setOf("a.game"), sessionEndsAt = 500L,
-            schedules = listOf(Schedule("s", 0, 23 * 60, setOf(mon))))
+        val st = State(
+            selected = setOf("a.game"),
+            sessionEndsAt = 500L,
+            schedules = listOf(Schedule("s", 0, 23 * 60, setOf(mon))),
+        )
         assertEquals(Shield.SCHEDULE, Rules.shield("a.game", st, now(), launcher, exempt))
         assertNull(Rules.shield("a.game", st.copy(schedules = emptyList()), now(), launcher, exempt))
+    }
+
+    @Test fun scheduleCustomAppListOverridesFocusList() {
+        val sched = Schedule("s", 9 * 60, 17 * 60, setOf(mon), mode = Mode.BLOCK_LIST, apps = setOf("b.social"))
+        val st = State(selected = setOf("a.game"), schedules = listOf(sched))
+        assertNull(Rules.shield("a.game", st, now(), launcher, exempt))
+        assertEquals(Shield.SCHEDULE, Rules.shield("b.social", st, now(), launcher, exempt))
     }
 
     @Test fun intentionThenLimit() {
@@ -57,9 +72,106 @@ class RulesTest {
         assertNull(Rules.useOpen(st, "b.social", later.millis))
     }
 
+    @Test fun cumulativeDailyTimeLimitOverridesActivePassAndWorksWithoutOpenCap() {
+        val st = State(
+            intentions = mapOf("b.social" to Intention(opensPerDay = 0, minutesPerOpen = 5, dailyMinutesLimit = 30)),
+            passes = mapOf("b.social" to 999_999L),
+        )
+        assertNull(Rules.shield("b.social", st, now(), launcher, exempt, mapOf("b.social" to 29 * 60_000L)))
+        assertEquals(
+            Shield.TIME_LIMIT_REACHED,
+            Rules.shield("b.social", st, now(), launcher, exempt, mapOf("b.social" to 30 * 60_000L)),
+        )
+    }
+
     @Test fun newDayResetsOpens() {
         val st = State(opensDay = "2026-12-05", opensToday = mapOf("b.social" to 3))
         assertEquals(0, Rules.opensToday(Rules.rollDay(st, "2026-12-06"), "b.social"))
         assertEquals(3, Rules.opensToday(Rules.rollDay(st, "2026-12-05"), "b.social"))
+    }
+
+    @Test fun strictModeTracksSessionAndStrictSchedules() {
+        val strictSession = State(sessionEndsAt = 5_000L, sessionStrict = true)
+        assertTrue(Rules.isStrictActive(strictSession, now(millis = 1_000L)))
+        assertFalse(Rules.isStrictActive(strictSession, now(millis = 6_000L)))
+
+        val strictSchedule = State(schedules = listOf(Schedule("s", 9 * 60, 17 * 60, setOf(mon), strict = true)))
+        assertTrue(Rules.isStrictActive(strictSchedule, now(min = 12 * 60)))
+        assertFalse(Rules.isStrictActive(strictSchedule, now(min = 18 * 60)))
+    }
+
+    @Test fun websiteNormalizationAndSubdomainMatching() {
+        assertEquals("reddit.com", Rules.normalizeDomain("https://www.reddit.com/r/android?sort=top"))
+        assertEquals("x.com", Rules.normalizeDomain("m.x.com/home"))
+        assertNull(Rules.normalizeDomain("not a domain"))
+        assertNull(Rules.normalizeDomain("localhost"))
+
+        val domains = setOf("reddit.com", "youtube.com")
+        assertEquals("reddit.com", Rules.matchedDomain("https://old.reddit.com/r/kotlin", domains))
+        assertEquals("youtube.com", Rules.matchedDomain("youtube.com/shorts/abc", domains))
+        assertNull(Rules.matchedDomain("notreddit.com", domains))
+
+        val sessionOnly = State(blockedDomains = domains, blockWebsitesAlways = false, sessionEndsAt = 5_000L)
+        assertEquals("reddit.com", Rules.shouldBlockWebsite("reddit.com", sessionOnly, now(millis = 1_000L)))
+        assertNull(Rules.shouldBlockWebsite("reddit.com", sessionOnly, now(millis = 9_000L)))
+    }
+
+    @Test fun settingsTamperDetectionOnlyMatchesSelfApp() {
+        assertTrue(
+            Rules.isSettingsTamper(
+                pkg = "com.android.settings",
+                visibleTexts = listOf("App info", "Screen Time", "Force stop", "Uninstall"),
+                selfPkg = "dev.screentime",
+                selfLabel = "Screen Time",
+            ),
+        )
+        assertFalse(
+            Rules.isSettingsTamper(
+                pkg = "com.android.settings",
+                visibleTexts = listOf("Wi-Fi", "Bluetooth", "Display"),
+                selfPkg = "dev.screentime",
+                selfLabel = "Screen Time",
+            ),
+        )
+        assertFalse(
+            Rules.isSettingsTamper(
+                pkg = "com.android.chrome",
+                visibleTexts = listOf("Screen Time", "Uninstall"),
+                selfPkg = "dev.screentime",
+                selfLabel = "Screen Time",
+            ),
+        )
+    }
+
+    @Test fun streaksRollAndBreakLimitResetsStreak() {
+        val initial = State(
+            opensDay = "2026-12-05",
+            intentions = mapOf(
+                "b.social" to Intention(opensPerDay = 1, minutesPerOpen = 5, streak = 3),
+                "a.game" to Intention(opensPerDay = 1, minutesPerOpen = 5, streak = 2),
+            ),
+            brokenToday = setOf("a.game"),
+        )
+        val rolled = Rules.rollDay(initial, "2026-12-06")
+        assertEquals(4, rolled.intentions.getValue("b.social").streak)
+        assertEquals(0, rolled.intentions.getValue("a.game").streak)
+        assertTrue(rolled.brokenToday.isEmpty())
+
+        val broken = Rules.breakLimit(rolled, "b.social", 10_000L)!!
+        assertEquals(0, broken.intentions.getValue("b.social").streak)
+        assertTrue("b.social" in broken.brokenToday)
+        assertNull(Rules.shield("b.social", broken, now(millis = 15_000L), launcher, exempt))
+    }
+
+    @Test fun scheduleSkipUntilIgnoredWhenStrictAndEssentialAppsStayOpenInAllowList() {
+        val regular = Schedule("r", 9 * 60, 17 * 60, setOf(mon), skipUntil = 5_000L)
+        val strict = Schedule("s", 9 * 60, 17 * 60, setOf(mon), strict = true, skipUntil = 5_000L)
+        assertFalse(Rules.scheduleActive(regular, mon, 12 * 60, nowMillis = 2_000L))
+        assertTrue(Rules.scheduleActive(regular, mon, 12 * 60, nowMillis = 6_000L))
+        assertTrue(Rules.scheduleActive(strict, mon, 12 * 60, nowMillis = 2_000L))
+
+        val allowState = State(mode = Mode.ALLOW_LIST, selected = emptySet(), sessionEndsAt = 5_000L)
+        assertNull(Rules.shield("c.maps", allowState, now(), launcher, exempt, essentialApps = setOf("c.maps")))
+        assertEquals(Shield.SESSION, Rules.shield("a.game", allowState, now(), launcher, exempt, essentialApps = setOf("c.maps")))
     }
 }
