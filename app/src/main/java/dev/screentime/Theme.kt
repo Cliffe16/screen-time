@@ -92,4 +92,4 @@ private fun iconBitmap(ctx: Context, pkg: String): ImageBitmap? = runCatching {
         d.setBounds(0, 0, px, px)
         d.draw(Canvas(b))
     }.asImageBitmap()
-}.getOrNull()
+}.onFailure { android.util.Log.w("ScreenTime", "icon $pkg", it) }.getOrNull()
