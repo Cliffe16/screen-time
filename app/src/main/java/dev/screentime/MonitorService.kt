@@ -126,7 +126,7 @@ class MonitorService : Service() {
     private fun buildOngoingNotification(text: String): Notification {
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
         return Notification.Builder(this, CHANNEL)
-            .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
+            .setSmallIcon(R.drawable.ic_stat_shield)
             .setContentTitle("Screen Time is on")
             .setContentText(text)
             .setContentIntent(open)
@@ -149,7 +149,7 @@ class MonitorService : Service() {
         nm.createNotificationChannel(NotificationChannel(CHANNEL_ALERTS, "Block alerts", NotificationManager.IMPORTANCE_HIGH))
         val pi = PendingIntent.getActivity(this, 2, blockIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val n = Notification.Builder(this, CHANNEL_ALERTS)
-            .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
+            .setSmallIcon(R.drawable.ic_stat_shield)
             .setContentTitle("${Store.label(this, pkg)} is blocked")
             .setContentText("Tap to open the pause screen")
             .setContentIntent(pi)

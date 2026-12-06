@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Calm rounded shield outline inside the 66dp adaptive safe zone -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,27 L73,34.5 V53.5 C73,66.2 64.9,75.8 54,80 C43.1,75.8 35,66.2 35,53.5 V34.5 Z"
+        android:strokeColor="#8FD6C4"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="4.2" />
+    <!-- Centered hourglass representing intentional screen time -->
+    <path
+        android:fillColor="#E6F5F0"
+        android:pathData="M45.5,41.5 H62.5 V44.5 C62.5,48.5 58.6,51.2 56.2,52.8 C58.6,54.4 62.5,57.1 62.5,61.1 V64.5 H45.5 V61.1 C45.5,57.1 49.4,54.4 51.8,52.8 C49.4,51.2 45.5,48.5 45.5,44.5 Z M49,44.5 C49,46.8 51.8,49.1 54,50.4 C56.2,49.1 59,46.8 59,44.5 H49 Z M54,55.2 C51.8,56.5 49,58.8 49,61.1 H59 C59,58.8 56.2,56.5 54,55.2 Z" />
+</vector>
