@@ -41,7 +41,10 @@ object Store {
 
     fun importJson(ctx: Context, raw: String): Result<State> = runCatching {
         val current = load(ctx)
-        require(!Rules.isStrictActive(current, now())) { "Cannot restore backup while strict mode is active." }
+        val usage = if (hasUsageAccess(ctx)) runCatching { UsageStatsHelper.todayUsageMillis(ctx) }.getOrDefault(emptyMap()) else emptyMap()
+        require(!Rules.isTamperGuardActive(current, now(), usage)) {
+            "Cannot restore backup while strict mode is active or a daily limit is reached."
+        }
         val parsed = decode(JSONObject(raw))
         save(ctx, parsed)
         parsed

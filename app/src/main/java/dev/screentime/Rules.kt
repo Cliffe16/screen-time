@@ -77,11 +77,14 @@ object Rules {
         "com.google.android.packageinstaller",
         "com.android.packageinstaller",
         "com.samsung.android.packageinstaller",
+        "com.samsung.android.lool", // Samsung Device Care (sleeping / deep sleeping apps)
     )
 
-    private val TAMPER_KEYWORDS = listOf(
+    private val SELF_TAMPER_KEYWORDS = listOf(
         "force stop",
         "uninstall",
+        "clear data",
+        "clear storage",
         "usage data",
         "usage access",
         "appear on top",
@@ -90,7 +93,19 @@ object Rules {
         "downloaded apps",
         "accessibility",
         "deactivate",
+        "disable",
+        "revoke",
+        "restricted",
         "app info",
+        "sleeping apps",
+        "deep sleeping",
+    )
+
+    private val CLOCK_TAMPER_KEYWORDS = listOf(
+        "date and time",
+        "set date",
+        "set time",
+        "automatic date and time",
     )
 
     fun scheduleActive(s: Schedule, dayOfWeek: Int, minuteOfDay: Int, nowMillis: Long = 0L): Boolean {
@@ -158,6 +173,36 @@ object Rules {
         (state.sessionStrict && state.sessionEndsAt > now.millis) ||
             state.schedules.any { it.strict && scheduleActive(it, now.dayOfWeek, now.minuteOfDay, now.millis) }
 
+    /** True when [pkg] has exhausted either its daily time limit or its daily opens budget today. */
+    fun isLimitExhausted(pkg: String, state: State, usageTodayMs: Map<String, Long> = emptyMap()): Boolean {
+        val limit = state.intentions[pkg] ?: return false
+        val timeUp = limit.dailyMinutesLimit > 0 && (usageTodayMs[pkg] ?: 0L) >= limit.dailyMinutesLimit * 60_000L
+        val opensUp = limit.opensPerDay > 0 && opensToday(state, pkg) >= limit.opensPerDay
+        return timeUp || opensUp
+    }
+
+    /** True when any configured app limit has already timed out today. */
+    fun hasExhaustedLimit(state: State, usageTodayMs: Map<String, Long> = emptyMap()): Boolean =
+        state.intentions.keys.any { isLimitExhausted(it, state, usageTodayMs) }
+
+    /** True when tamper protections (Settings/Date-Time/Import lock) should engage. */
+    fun isTamperGuardActive(state: State, now: Now, usageTodayMs: Map<String, Long> = emptyMap()): Boolean =
+        isStrictActive(state, now) || hasExhaustedLimit(state, usageTodayMs)
+
+    /**
+     * Prevents weakening a daily limit once it is exhausted today (or during strict mode).
+     * Tightening (fewer opens, shorter pass, smaller daily cap) is always allowed.
+     */
+    fun isWeakeningLimit(old: Intention, updated: Intention): Boolean {
+        // Opens cap weakened: removed cap (old > 0 -> new == 0) or raised allowed opens
+        if (old.opensPerDay > 0 && (updated.opensPerDay == 0 || updated.opensPerDay > old.opensPerDay)) return true
+        // Pass length weakened while opens cap active
+        if (old.opensPerDay > 0 && updated.minutesPerOpen > old.minutesPerOpen) return true
+        // Daily time cap weakened: removed cap (old > 0 -> new == 0) or raised daily minutes
+        if (old.dailyMinutesLimit > 0 && (updated.dailyMinutesLimit == 0 || updated.dailyMinutesLimit > old.dailyMinutesLimit)) return true
+        return false
+    }
+
     /**
      * Which shield to show for [pkg], or null to let it through.
      * Priority: exempt > focus session > schedule > daily time limit > active pass > daily opens limit > intention.
@@ -198,20 +243,12 @@ object Rules {
         )
     }
 
-    /** Grants an emergency over-limit open for [pkg] and resets its streak (preserving v0.3.0 behavior). */
-    fun breakLimit(state: State, pkg: String, nowMillis: Long): State? {
-        val intention = state.intentions[pkg] ?: return null
-        return state.copy(
-            intentions = state.intentions + (pkg to intention.copy(streak = 0)),
-            opensToday = state.opensToday + (pkg to opensToday(state, pkg) + 1),
-            passes = state.passes + (pkg to nowMillis + intention.minutesPerOpen * 60_000L),
-            brokenToday = state.brokenToday + pkg,
-        )
-    }
-
-    /** Clears daily counters when the calendar day changes and updates intention streaks. */
+    /**
+     * Clears daily counters ONLY when the calendar day moves forward (yyyy-MM-dd).
+     * Rolling the device clock backward can never reset today's counters.
+     */
     fun rollDay(state: State, today: String): State {
-        if (state.opensDay == today) return state
+        if (state.opensDay.isNotEmpty() && today <= state.opensDay) return state
         val updatedIntentions = if (state.opensDay.isEmpty()) {
             state.intentions
         } else {
@@ -222,6 +259,7 @@ object Rules {
         return state.copy(
             opensDay = today,
             opensToday = emptyMap(),
+            passes = emptyMap(),
             brokenToday = emptySet(),
             intentions = updatedIntentions,
         )
@@ -258,14 +296,17 @@ object Rules {
     }
 
     /**
-     * Detects attempts inside Settings or Package Installer to force-stop, uninstall, or revoke
-     * permissions for this app while strict mode is active.
+     * Detects attempts inside Settings, Package Installer, or Samsung Device Care to force-stop,
+     * clear data, uninstall, put to sleep, revoke permissions, or change the device date/time.
      */
     fun isSettingsTamper(pkg: String, visibleTexts: List<String>, selfPkg: String, selfLabel: String): Boolean {
         if (pkg !in SETTINGS_PKGS) return false
         val joined = visibleTexts.joinToString("\n").lowercase()
+        if (pkg == "com.android.settings" && CLOCK_TAMPER_KEYWORDS.any { joined.contains(it) }) {
+            return true
+        }
         val mentionsSelf = joined.contains(selfPkg.lowercase()) || joined.contains(selfLabel.lowercase())
         if (!mentionsSelf) return false
-        return TAMPER_KEYWORDS.any { joined.contains(it) }
+        return SELF_TAMPER_KEYWORDS.any { joined.contains(it) }
     }
 }

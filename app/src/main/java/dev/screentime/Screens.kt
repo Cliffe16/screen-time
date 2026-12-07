@@ -459,6 +459,7 @@ fun LimitsTab(
     val todayUsage by produceState(emptyMap<String, Long>(), state.intentions.keys) {
         value = withContext(Dispatchers.IO) { runCatching { UsageStatsHelper.todayUsageMillis(ctx) }.getOrDefault(emptyMap()) }
     }
+    val tamperLocked = Rules.isTamperGuardActive(state, Now(now, c.get(Calendar.DAY_OF_WEEK), c.get(Calendar.HOUR_OF_DAY) * 60 + c.get(Calendar.MINUTE)), todayUsage)
 
     var editingPkg by remember { mutableStateOf<String?>(null) }
     var domainInput by remember { mutableStateOf("") }
@@ -479,12 +480,14 @@ fun LimitsTab(
                 val limit = state.intentions.getValue(pkg)
                 val usedMs = todayUsage[pkg] ?: 0L
                 val usedOpens = Rules.opensToday(state, pkg)
+                val exhausted = Rules.isLimitExhausted(pkg, state, todayUsage)
                 val summary = buildList {
                     if (limit.dailyMinutesLimit > 0) add("${formatDuration(usedMs)} / ${minutesLabel(limit.dailyMinutesLimit)}")
                     if (limit.opensPerDay > 0) {
                         val left = (limit.opensPerDay - usedOpens).coerceAtLeast(0)
                         add("$left/${limit.opensPerDay} opens (${limit.minutesPerOpen}m)")
                     }
+                    if (exhausted) add("Locked until tomorrow")
                     if (limit.streak > 0) add("${limit.streak}-day streak")
                 }.joinToString(" · ").ifEmpty { "No limits active" }
 
@@ -492,7 +495,7 @@ fun LimitsTab(
                     modifier = Modifier.clickable { editingPkg = pkg }.padding(horizontal = 8.dp),
                     leadingContent = { AppIcon(pkg) },
                     supportingContent = { Text(summary) },
-                    trailingContent = { Icon(Icons.Filled.ChevronRight, "Edit limit") },
+                    trailingContent = { Icon(if (exhausted || strictLocked) Icons.Outlined.Lock else Icons.Filled.ChevronRight, "Edit limit") },
                 ) { Text(names[pkg] ?: pkg, maxLines = 1, overflow = TextOverflow.Ellipsis) }
             }
 
@@ -529,7 +532,7 @@ fun LimitsTab(
                     }
                     Spacer(Modifier.height(12.dp))
                     Row(
-                        Modifier.fillMaxWidth().clickable(enabled = !strictLocked) {
+                        Modifier.fillMaxWidth().clickable(enabled = !tamperLocked) {
                             model.edit { it.copy(blockWebsitesAlways = !it.blockWebsitesAlways) }
                         }.padding(vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -544,7 +547,7 @@ fun LimitsTab(
                         }
                         Switch(
                             checked = state.blockWebsitesAlways,
-                            enabled = !strictLocked,
+                            enabled = !tamperLocked,
                             onCheckedChange = { v -> model.edit { it.copy(blockWebsitesAlways = v) } },
                         )
                     }
@@ -595,10 +598,10 @@ fun LimitsTab(
                                 InputChip(
                                     selected = true,
                                     onClick = {
-                                        if (!strictLocked) model.edit { it.copy(blockedDomains = it.blockedDomains - d) }
+                                        if (!tamperLocked) model.edit { it.copy(blockedDomains = it.blockedDomains - d) }
                                     },
                                     label = { Text(d) },
-                                    trailingIcon = if (!strictLocked) {
+                                    trailingIcon = if (!tamperLocked) {
                                         { Icon(Icons.Filled.Close, "Remove $d", Modifier.size(16.dp)) }
                                     } else {
                                         { Icon(Icons.Outlined.Lock, "Locked", Modifier.size(16.dp)) }
@@ -619,10 +622,12 @@ fun LimitsTab(
     editingPkg?.let { pkg ->
         val limit = state.intentions[pkg]
         if (limit != null) {
+            val exhausted = Rules.isLimitExhausted(pkg, state, todayUsage)
             EditLimitDialog(
                 appName = names[pkg] ?: pkg,
                 initial = limit,
-                strictLocked = strictLocked,
+                locked = strictLocked || exhausted,
+                exhausted = exhausted,
                 onDismiss = { editingPkg = null },
                 onSave = { updated ->
                     model.edit { it.copy(intentions = it.intentions + (pkg to updated)) }
@@ -643,7 +648,8 @@ fun LimitsTab(
 private fun EditLimitDialog(
     appName: String,
     initial: Intention,
-    strictLocked: Boolean,
+    locked: Boolean,
+    exhausted: Boolean,
     onDismiss: () -> Unit,
     onSave: (Intention) -> Unit,
     onDelete: () -> Unit,
@@ -651,18 +657,31 @@ private fun EditLimitDialog(
     var opensPerDay by remember { mutableIntStateOf(initial.opensPerDay) }
     var minutesPerOpen by remember { mutableIntStateOf(initial.minutesPerOpen) }
     var dailyLimit by remember { mutableIntStateOf(initial.dailyMinutesLimit) }
+    val candidate = Intention(opensPerDay, minutesPerOpen, dailyLimit, initial.streak)
+    val weakened = locked && Rules.isWeakeningLimit(initial, candidate)
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(appName) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
+                if (locked) {
+                    Text(
+                        if (exhausted) "Limit reached today — can only be tightened until tomorrow."
+                        else "Strict mode is on — limits cannot be loosened or removed right now.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(bottom = 12.dp),
+                    )
+                }
                 Text("Daily time limit", style = MaterialTheme.typography.titleSmall)
                 Spacer(Modifier.height(6.dp))
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     listOf(0, 15, 30, 45, 60, 90, 120, 180).forEach { m ->
+                        val allowed = !locked || initial.dailyMinutesLimit == 0 || (m in 1..initial.dailyMinutesLimit)
                         FilterChip(
                             selected = dailyLimit == m,
+                            enabled = allowed,
                             onClick = { dailyLimit = m },
                             label = { Text(if (m == 0) "Off" else minutesLabel(m)) },
                         )
@@ -672,7 +691,9 @@ private fun EditLimitDialog(
                 Text("Opens per day (0 = no open cap)", style = MaterialTheme.typography.titleSmall)
                 Spacer(Modifier.height(6.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    FilledTonalIconButton(onClick = { if (opensPerDay > 0) opensPerDay-- }, enabled = opensPerDay > 0) {
+                    val minOpens = if (locked && initial.opensPerDay > 0) 1 else 0
+                    val maxOpens = if (locked && initial.opensPerDay > 0) initial.opensPerDay else 50
+                    FilledTonalIconButton(onClick = { if (opensPerDay > minOpens) opensPerDay-- }, enabled = opensPerDay > minOpens) {
                         Icon(Icons.Outlined.Remove, "Fewer opens")
                     }
                     Text(
@@ -681,7 +702,7 @@ private fun EditLimitDialog(
                         modifier = Modifier.width(56.dp),
                         textAlign = TextAlign.Center,
                     )
-                    FilledTonalIconButton(onClick = { if (opensPerDay < 50) opensPerDay++ }, enabled = opensPerDay < 50) {
+                    FilledTonalIconButton(onClick = { if (opensPerDay < maxOpens) opensPerDay++ }, enabled = opensPerDay < maxOpens) {
                         Icon(Icons.Filled.Add, "More opens")
                     }
                 }
@@ -691,8 +712,10 @@ private fun EditLimitDialog(
                     Spacer(Modifier.height(6.dp))
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         listOf(1, 2, 5, 10, 15, 30).forEach { m ->
+                            val allowed = !locked || initial.opensPerDay == 0 || m <= initial.minutesPerOpen
                             FilterChip(
                                 selected = minutesPerOpen == m,
+                                enabled = allowed,
                                 onClick = { minutesPerOpen = m },
                                 label = { Text("${m}m") },
                             )
@@ -706,18 +729,25 @@ private fun EditLimitDialog(
                         color = MaterialTheme.colorScheme.error,
                         modifier = Modifier.padding(top = 8.dp),
                     )
+                } else if (weakened) {
+                    Text(
+                        "Cannot loosen a limit after timeout.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.padding(top = 8.dp),
+                    )
                 }
             }
         },
         confirmButton = {
             TextButton(
-                enabled = (opensPerDay > 0 || dailyLimit > 0),
-                onClick = { onSave(Intention(opensPerDay, minutesPerOpen, dailyLimit, initial.streak)) },
+                enabled = (opensPerDay > 0 || dailyLimit > 0) && !weakened,
+                onClick = { onSave(candidate) },
             ) { Text("Save") }
         },
         dismissButton = {
             Row {
-                if (!strictLocked) {
+                if (!locked) {
                     TextButton(onClick = onDelete) { Text("Remove", color = MaterialTheme.colorScheme.error) }
                 }
                 TextButton(onClick = onDismiss) { Text("Cancel") }

@@ -2,6 +2,7 @@ package dev.screentime
 
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.addCallback
@@ -41,66 +42,95 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 
-private data class BlockRequest(val pkg: String, val shield: Shield, val domain: String?)
+private data class BlockRequest(val pkg: String, val shield: Shield, val domain: String?, val seq: Long)
 
 /** Full-screen pause shown over a blocked app or website. Back and the main button both leave to the home screen. */
 class BlockActivity : ComponentActivity() {
     private var request by mutableStateOf<BlockRequest?>(null)
+    private var currentState by mutableStateOf(State())
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         onBackPressedDispatcher.addCallback(this) { goHome() }
+        currentState = Store.load(this)
         if (!read(intent)) return finish()
         setContent {
-            val state = Store.load(this)
-            ScreenTimeTheme(state.themeMode) {
+            ScreenTimeTheme(currentState.themeMode) {
                 request?.let { req ->
                     BlockScreen(
                         req = req,
-                        state = state,
+                        state = currentState,
                         onLeave = ::goHome,
                         onOpenAnyway = { openAnyway(req.pkg) },
-                        onBreakLimit = { breakLimit(req.pkg) },
                     )
                 }
             }
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        isVisible = true
+        currentState = Store.load(this)
+        if (isInMultiWindowMode) goHome()
+    }
+
+    override fun onPause() {
+        isVisible = false
+        super.onPause()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        currentState = Store.load(this)
         if (!read(intent)) finish()
+    }
+
+    override fun onMultiWindowModeChanged(isInMultiWindowMode: Boolean, newConfig: Configuration) {
+        super.onMultiWindowModeChanged(isInMultiWindowMode, newConfig)
+        if (isInMultiWindowMode) goHome()
     }
 
     private fun read(intent: Intent): Boolean {
         val pkg = intent.getStringExtra(EXTRA_PKG) ?: return false
         val shield = runCatching { Shield.valueOf(intent.getStringExtra(EXTRA_SHIELD)!!) }.getOrNull() ?: return false
         val domain = intent.getStringExtra(EXTRA_DOMAIN)
-        request = BlockRequest(pkg, shield, domain)
+        request = BlockRequest(pkg, shield, domain, System.nanoTime())
         return true
     }
 
     private fun openAnyway(pkg: String) {
-        val granted = Store.update(this) { Rules.useOpen(it, pkg, System.currentTimeMillis()) ?: it }
-        if ((granted.passes[pkg] ?: 0L) <= System.currentTimeMillis()) return goHome()
-        packageManager.getLaunchIntentForPackage(pkg)?.let { startActivity(it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
-        finish()
-    }
-
-    private fun breakLimit(pkg: String) {
-        val granted = Store.update(this) { Rules.breakLimit(it, pkg, System.currentTimeMillis()) ?: it }
-        if ((granted.passes[pkg] ?: 0L) <= System.currentTimeMillis()) return goHome()
+        val now = Store.now()
+        val latest = Store.load(this)
+        val usage = if (Store.hasUsageAccess(this)) runCatching { UsageStatsHelper.todayUsageMillis(this) }.getOrDefault(emptyMap()) else emptyMap()
+        // Re-check live rules so a stale screen can never bypass a newly active session, schedule, or time limit.
+        val liveShield = Rules.shield(pkg, latest, now, Store.launcherApps(this), Store.exemptApps(this), usage, Store.essentialApps(this))
+        if (liveShield != Shield.INTENTION) {
+            currentState = latest
+            if (liveShield != null) request = BlockRequest(pkg, liveShield, null, System.nanoTime()) else goHome()
+            return
+        }
+        val granted = Store.update(this) { Rules.useOpen(it, pkg, now.millis) ?: it }
+        val expiry = granted.passes[pkg] ?: 0L
+        if (expiry <= now.millis) return goHome()
+        // Schedule an exact wakeup when this pass times out so Doze can never let the app stay open past expiry.
+        BootReceiver.schedulePassExpiry(this, pkg, expiry)
         packageManager.getLaunchIntentForPackage(pkg)?.let { startActivity(it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
         finish()
     }
 
     private fun goHome() {
+        GuardAccessibilityService.collapseToHome()
         startActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         finish()
     }
 
     companion object {
+        @Volatile
+        var isVisible: Boolean = false
+            private set
+
         private const val EXTRA_PKG = "pkg"
         private const val EXTRA_SHIELD = "shield"
         private const val EXTRA_DOMAIN = "domain"
@@ -120,17 +150,15 @@ private fun BlockScreen(
     state: State,
     onLeave: () -> Unit,
     onOpenAnyway: () -> Unit,
-    onBreakLimit: () -> Unit,
 ) {
     val ctx = androidx.compose.ui.platform.LocalContext.current
     val name = Store.label(ctx, req.pkg)
     val now = Store.now()
     val shield = req.shield
-    val canCountdown = shield == Shield.INTENTION || shield == Shield.LIMIT_REACHED
 
-    var countdown by remember(req) { mutableIntStateOf(if (canCountdown) state.shieldCountdownSec else 0) }
-    LaunchedEffect(req, state.shieldCountdownSec) {
-        if (!canCountdown) return@LaunchedEffect
+    var countdown by remember(req.seq) { mutableIntStateOf(if (shield == Shield.INTENTION) state.shieldCountdownSec else 0) }
+    LaunchedEffect(req.seq, state.shieldCountdownSec) {
+        if (shield != Shield.INTENTION) return@LaunchedEffect
         var left = state.shieldCountdownSec
         countdown = left
         while (left > 0) {
@@ -172,8 +200,8 @@ private fun BlockScreen(
             val site = req.domain ?: "This website"
             "$site is blocked" to "Close this tab or leave the browser to stay focused."
         }
-        Shield.STRICT_LOCK -> "Strict mode is active" to
-            "Force-stopping, uninstalling, or changing Screen Time permissions is locked until your strict session or schedule ends."
+        Shield.STRICT_LOCK -> "Protected settings locked" to
+            "Force-stopping, clearing data, uninstalling, changing date/time, or revoking permissions is locked until your strict session ends or tomorrow."
     }
 
     val primaryLabel = when (shield) {
@@ -221,21 +249,6 @@ private fun BlockScreen(
                     if (ready) "Open for $mins ${if (mins == 1) "minute" else "minutes"}" else "Wait ${countdown}s…",
                     color = if (ready) ShieldColors.Ink else ShieldColors.Muted,
                 )
-            }
-        } else if (shield == Shield.LIMIT_REACHED && state.intentions[req.pkg] != null && !Rules.isStrictActive(state, now)) {
-            val limit = state.intentions.getValue(req.pkg)
-            val ready = countdown <= 0
-            val label = when {
-                !ready -> "Wait ${countdown}s…"
-                limit.streak > 0 -> "Open anyway and end the ${limit.streak}-day streak"
-                else -> "Open anyway for ${limit.minutesPerOpen} minutes"
-            }
-            TextButton(
-                onClick = onBreakLimit,
-                enabled = ready,
-                modifier = Modifier.fillMaxWidth().height(52.dp).padding(top = 4.dp),
-            ) {
-                Text(label, color = if (ready) ShieldColors.Muted else ShieldColors.Muted.copy(alpha = 0.6f))
             }
         }
     }

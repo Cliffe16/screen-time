@@ -118,8 +118,8 @@ object UsageStatsHelper {
                 }
             }
         }
-        // Cap an unclosed session at endMs (only if recent, avoiding runaway overnight totals).
-        if (activePkg != null && endMs - activeSince < 2 * 3_600_000L) {
+        // Cap an unclosed foreground session at endMs so active usage is never dropped mid-session.
+        if (activePkg != null && endMs - activeSince < 12 * 3_600_000L) {
             closeActive(endMs)
         }
 

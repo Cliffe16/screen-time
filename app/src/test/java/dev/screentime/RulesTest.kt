@@ -62,7 +62,7 @@ class RulesTest {
         assertEquals(Shield.SCHEDULE, Rules.shield("b.social", st, now(), launcher, exempt))
     }
 
-    @Test fun intentionThenLimit() {
+    @Test fun intentionThenLimitStaysBlockedAfterTimeout() {
         var st = State(intentions = mapOf("b.social" to Intention(opensPerDay = 1, minutesPerOpen = 5)))
         assertEquals(Shield.INTENTION, Rules.shield("b.social", st, now(), launcher, exempt))
         st = Rules.useOpen(st, "b.social", 1_000L)!!
@@ -70,6 +70,8 @@ class RulesTest {
         val later = now(millis = 1_000L + 5 * 60_000L)
         assertEquals(Shield.LIMIT_REACHED, Rules.shield("b.social", st, later, launcher, exempt))
         assertNull(Rules.useOpen(st, "b.social", later.millis))
+        assertTrue(Rules.isLimitExhausted("b.social", st))
+        assertTrue(Rules.isTamperGuardActive(st, later))
     }
 
     @Test fun cumulativeDailyTimeLimitOverridesActivePassAndWorksWithoutOpenCap() {
@@ -77,17 +79,41 @@ class RulesTest {
             intentions = mapOf("b.social" to Intention(opensPerDay = 0, minutesPerOpen = 5, dailyMinutesLimit = 30)),
             passes = mapOf("b.social" to 999_999L),
         )
-        assertNull(Rules.shield("b.social", st, now(), launcher, exempt, mapOf("b.social" to 29 * 60_000L)))
-        assertEquals(
-            Shield.TIME_LIMIT_REACHED,
-            Rules.shield("b.social", st, now(), launcher, exempt, mapOf("b.social" to 30 * 60_000L)),
-        )
+        val under = mapOf("b.social" to 29 * 60_000L)
+        val reached = mapOf("b.social" to 30 * 60_000L)
+        assertNull(Rules.shield("b.social", st, now(), launcher, exempt, under))
+        assertFalse(Rules.isLimitExhausted("b.social", st, under))
+        assertEquals(Shield.TIME_LIMIT_REACHED, Rules.shield("b.social", st, now(), launcher, exempt, reached))
+        assertTrue(Rules.isLimitExhausted("b.social", st, reached))
+        assertTrue(Rules.isTamperGuardActive(st, now(), reached))
     }
 
-    @Test fun newDayResetsOpens() {
-        val st = State(opensDay = "2026-12-05", opensToday = mapOf("b.social" to 3))
-        assertEquals(0, Rules.opensToday(Rules.rollDay(st, "2026-12-06"), "b.social"))
+    @Test fun newDayResetsOpensOnlyForwardNeverBackward() {
+        val st = State(
+            opensDay = "2026-12-06",
+            opensToday = mapOf("b.social" to 3),
+            passes = mapOf("b.social" to 5_000L),
+        )
+        // Rolling device clock backward must NOT clear today's counters.
         assertEquals(3, Rules.opensToday(Rules.rollDay(st, "2026-12-05"), "b.social"))
+        assertEquals(3, Rules.opensToday(Rules.rollDay(st, "2026-12-06"), "b.social"))
+        // Rolling forward to the next day resets opens and passes.
+        val next = Rules.rollDay(st, "2026-12-07")
+        assertEquals(0, Rules.opensToday(next, "b.social"))
+        assertTrue(next.passes.isEmpty())
+    }
+
+    @Test fun cannotWeakenLimitAfterTimeoutButCanTighten() {
+        val base = Intention(opensPerDay = 3, minutesPerOpen = 5, dailyMinutesLimit = 30)
+        // Weakening attempts must be rejected
+        assertTrue(Rules.isWeakeningLimit(base, base.copy(opensPerDay = 4)))
+        assertTrue(Rules.isWeakeningLimit(base, base.copy(opensPerDay = 0)))
+        assertTrue(Rules.isWeakeningLimit(base, base.copy(minutesPerOpen = 10)))
+        assertTrue(Rules.isWeakeningLimit(base, base.copy(dailyMinutesLimit = 45)))
+        assertTrue(Rules.isWeakeningLimit(base, base.copy(dailyMinutesLimit = 0)))
+        // Same or stricter is allowed
+        assertFalse(Rules.isWeakeningLimit(base, base))
+        assertFalse(Rules.isWeakeningLimit(base, base.copy(opensPerDay = 2, minutesPerOpen = 2, dailyMinutesLimit = 15)))
     }
 
     @Test fun strictModeTracksSessionAndStrictSchedules() {
@@ -116,11 +142,35 @@ class RulesTest {
         assertNull(Rules.shouldBlockWebsite("reddit.com", sessionOnly, now(millis = 9_000L)))
     }
 
-    @Test fun settingsTamperDetectionOnlyMatchesSelfApp() {
+    @Test fun settingsTamperCatchesForceStopClearDataDeviceCareAndClock() {
         assertTrue(
             Rules.isSettingsTamper(
                 pkg = "com.android.settings",
                 visibleTexts = listOf("App info", "Screen Time", "Force stop", "Uninstall"),
+                selfPkg = "dev.screentime",
+                selfLabel = "Screen Time",
+            ),
+        )
+        assertTrue(
+            Rules.isSettingsTamper(
+                pkg = "com.android.settings",
+                visibleTexts = listOf("Storage", "Screen Time", "Clear data", "Clear cache"),
+                selfPkg = "dev.screentime",
+                selfLabel = "Screen Time",
+            ),
+        )
+        assertTrue(
+            Rules.isSettingsTamper(
+                pkg = "com.android.settings",
+                visibleTexts = listOf("Date and time", "Automatic date and time", "Set date"),
+                selfPkg = "dev.screentime",
+                selfLabel = "Screen Time",
+            ),
+        )
+        assertTrue(
+            Rules.isSettingsTamper(
+                pkg = "com.samsung.android.lool",
+                visibleTexts = listOf("Deep sleeping apps", "Screen Time"),
                 selfPkg = "dev.screentime",
                 selfLabel = "Screen Time",
             ),
@@ -143,7 +193,7 @@ class RulesTest {
         )
     }
 
-    @Test fun streaksRollAndBreakLimitResetsStreak() {
+    @Test fun streaksRollForwardCleanly() {
         val initial = State(
             opensDay = "2026-12-05",
             intentions = mapOf(
@@ -156,11 +206,6 @@ class RulesTest {
         assertEquals(4, rolled.intentions.getValue("b.social").streak)
         assertEquals(0, rolled.intentions.getValue("a.game").streak)
         assertTrue(rolled.brokenToday.isEmpty())
-
-        val broken = Rules.breakLimit(rolled, "b.social", 10_000L)!!
-        assertEquals(0, broken.intentions.getValue("b.social").streak)
-        assertTrue("b.social" in broken.brokenToday)
-        assertNull(Rules.shield("b.social", broken, now(millis = 15_000L), launcher, exempt))
     }
 
     @Test fun scheduleSkipUntilIgnoredWhenStrictAndEssentialAppsStayOpenInAllowList() {

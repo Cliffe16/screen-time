@@ -181,7 +181,7 @@ fun UsageTab(onOpenSettings: () -> Unit) {
 
         item {
             Text(
-                "Apps on ${selectedDay.dayLabel}",
+                if (selectedDay.dayLabel == "Today") "Today's apps" else "Apps on ${selectedDay.dayLabel}",
                 style = MaterialTheme.typography.titleLarge,
                 modifier = Modifier.padding(start = 24.dp, top = 24.dp, bottom = 8.dp),
             )
@@ -235,9 +235,13 @@ fun SettingsScreen(
     onImportBackup: () -> Unit,
     onClose: () -> Unit,
 ) {
+    val ctx = LocalContext.current
     val state = model.state
     val now = Store.now()
-    val strictLocked = Rules.isStrictActive(state, now)
+    val todayUsage by produceState(emptyMap<String, Long>(), state.intentions.keys) {
+        value = withContext(Dispatchers.IO) { runCatching { UsageStatsHelper.todayUsageMillis(ctx) }.getOrDefault(emptyMap()) }
+    }
+    val strictLocked = Rules.isTamperGuardActive(state, now, todayUsage)
 
     Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         TopAppBar(

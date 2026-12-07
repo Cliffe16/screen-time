@@ -3,12 +3,14 @@ package dev.screentime
 import android.accessibilityservice.AccessibilityService
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 
 /**
  * Optional enhanced protection service:
- * 1) Instant app shield without waiting for the 1s UsageStats poll.
- * 2) Strict-mode guard against force-stopping, uninstalling, or revoking permissions in Settings.
- * 3) Website/URL blocking inside major Android browsers (Chrome, Samsung Internet, Firefox, Brave, Edge, Opera, DuckDuckGo, Vivaldi).
+ * 1) Instant app shield across ALL visible windows (including split-screen, Samsung Pop-up view, and PiP).
+ * 2) Tamper guard against force-stopping, clearing data, uninstalling, sleeping, revoking permissions, or changing
+ *    date/time in Settings while strict mode is active or a daily limit is reached.
+ * 3) Website/URL blocking inside major Android browsers.
  */
 class GuardAccessibilityService : AccessibilityService() {
 
@@ -17,20 +19,48 @@ class GuardAccessibilityService : AccessibilityService() {
     private var usageCache = Pair(emptyMap<String, Long>(), 0L)
     private var lastBlock = Pair("", 0L)
 
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        instance = this
+    }
+
+    override fun onDestroy() {
+        if (instance === this) instance = null
+        super.onDestroy()
+    }
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        val pkg = event?.packageName?.toString() ?: return
-        if (pkg == packageName) return
+        val visibleWindows = currentAppWindows()
+        val visiblePkgs = buildSet {
+            event?.packageName?.toString()?.takeIf { it.isNotEmpty() }?.let { add(it) }
+            visibleWindows.forEach { (pkg, _) -> add(pkg) }
+        } - packageName
+        if (visiblePkgs.isEmpty()) return
 
         val now = Store.now()
         var state = Store.load(this)
         val today = Store.today()
         if (state.opensDay != today) state = Store.update(this) { Rules.rollDay(it, today) }
 
-        // 1. Strict-mode Settings / PackageInstaller anti-bypass
-        if (Rules.isStrictActive(state, now)) {
-            val root = rootInActiveWindow
-            if (root != null) {
-                val texts = collectTexts(root, limit = 60)
+        if (now.millis - appsCache.third > 60_000L) {
+            appsCache = Triple(Store.launcherApps(this), Store.exemptApps(this), now.millis)
+            essentialCache = Store.essentialApps(this)
+        }
+        val needsUsage = state.intentions.values.any { it.dailyMinutesLimit > 0 }
+        val refreshInterval = if (visiblePkgs.any { (state.intentions[it]?.dailyMinutesLimit ?: 0) > 0 }) 3_000L else 15_000L
+        if (needsUsage && now.millis - usageCache.second > refreshInterval) {
+            usageCache = UsageStatsHelper.todayUsageMillis(this) to now.millis
+        }
+        val usageMap = if (needsUsage) usageCache.first else emptyMap()
+
+        // 1. Tamper guard: Settings / PackageInstaller / Device Care / Date-Time
+        if (Rules.isTamperGuardActive(state, now, usageMap)) {
+            val candidates = visibleWindows.ifEmpty {
+                listOfNotNull(rootInActiveWindow?.let { r -> (r.packageName?.toString() ?: "") to r })
+            }
+            for ((pkg, root) in candidates) {
+                if (pkg.isEmpty() || pkg == packageName) continue
+                val texts = collectTexts(root, limit = 80)
                 if (Rules.isSettingsTamper(pkg, texts, packageName, getString(R.string.app_name))) {
                     if (allowBlock("strict:$pkg", now.millis)) {
                         performGlobalAction(GLOBAL_ACTION_HOME)
@@ -41,47 +71,62 @@ class GuardAccessibilityService : AccessibilityService() {
             }
         }
 
-        // 2. Instant app blocking
-        if (now.millis - appsCache.third > 60_000L) {
-            appsCache = Triple(Store.launcherApps(this), Store.exemptApps(this), now.millis)
-            essentialCache = Store.essentialApps(this)
-        }
-        val needsUsage = state.intentions.values.any { it.dailyMinutesLimit > 0 }
-        if (needsUsage && now.millis - usageCache.second > 15_000L) {
-            usageCache = UsageStatsHelper.todayUsageMillis(this) to now.millis
-        }
-        val usageMap = if (needsUsage) usageCache.first else emptyMap()
-        val shield = Rules.shield(pkg, state, now, appsCache.first, appsCache.second, usageMap, essentialCache)
-        if (shield != null) {
-            if (allowBlock("app:$pkg", now.millis)) {
-                launchShield(pkg, shield)
+        // 2. Instant app blocking across ALL visible panes (catches split-screen, pop-up view, PiP)
+        val multiPane = visibleWindows.map { it.first }.distinct().size > 1
+        for (pkg in visiblePkgs) {
+            val shield = Rules.shield(pkg, state, now, appsCache.first, appsCache.second, usageMap, essentialCache)
+            if (shield != null) {
+                if (allowBlock("app:$pkg", now.millis)) {
+                    if (multiPane) performGlobalAction(GLOBAL_ACTION_HOME)
+                    launchShield(pkg, shield)
+                }
+                return
             }
-            return
         }
 
-        // 3. Browser URL blocking
-        if (state.blockedDomains.isNotEmpty() && pkg in BROWSER_URL_IDS) {
-            val root = rootInActiveWindow ?: return
-            val urlText = extractBrowserUrl(root, pkg) ?: return
-            val matched = Rules.shouldBlockWebsite(urlText, state, now) ?: return
-            if (allowBlock("web:$matched", now.millis)) {
-                performGlobalAction(GLOBAL_ACTION_BACK)
-                launchShield(pkg, Shield.WEBSITE, matched)
+        // 3. Browser URL blocking across all visible browser windows
+        if (state.blockedDomains.isNotEmpty()) {
+            val browserWindows = visibleWindows.filter { it.first in BROWSER_URL_IDS }.ifEmpty {
+                val root = rootInActiveWindow
+                val p = event?.packageName?.toString()
+                if (root != null && p != null && p in BROWSER_URL_IDS) listOf(p to root) else emptyList()
+            }
+            for ((pkg, root) in browserWindows) {
+                val urlText = extractBrowserUrl(root, pkg) ?: continue
+                val matched = Rules.shouldBlockWebsite(urlText, state, now) ?: continue
+                if (allowBlock("web:$matched", now.millis)) {
+                    performGlobalAction(GLOBAL_ACTION_BACK)
+                    if (multiPane) performGlobalAction(GLOBAL_ACTION_HOME)
+                    launchShield(pkg, Shield.WEBSITE, matched)
+                }
+                return
             }
         }
     }
 
     override fun onInterrupt() = Unit
 
+    private fun currentAppWindows(): List<Pair<String, AccessibilityNodeInfo>> = runCatching {
+        windows.orEmpty()
+            .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+            .mapNotNull { w ->
+                val root = w.root ?: return@mapNotNull null
+                val pkg = root.packageName?.toString()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+                pkg to root
+            }
+    }.getOrDefault(emptyList())
+
     private fun allowBlock(key: String, nowMs: Long): Boolean {
-        if (lastBlock.first == key && nowMs - lastBlock.second < 1_500L) return false
+        if (BlockActivity.isVisible && lastBlock.first == key && nowMs - lastBlock.second < 1_500L) return false
+        if (lastBlock.first == key && nowMs - lastBlock.second < 600L) return false
         lastBlock = key to nowMs
         return true
     }
 
     private fun launchShield(pkg: String, shield: Shield, domain: String? = null) {
-        val ignored = runCatching { startActivity(BlockActivity.intent(this, pkg, shield, domain)) }
-        ignored.exceptionOrNull()
+        if (runCatching { startActivity(BlockActivity.intent(this, pkg, shield, domain)) }.isFailure) {
+            performGlobalAction(GLOBAL_ACTION_HOME)
+        }
     }
 
     private fun extractBrowserUrl(root: AccessibilityNodeInfo, pkg: String): String? {
@@ -91,7 +136,6 @@ class GuardAccessibilityService : AccessibilityService() {
             val txt = nodes?.firstOrNull()?.text?.toString()?.trim()
             if (!txt.isNullOrEmpty()) return txt
         }
-        // Fallback: look for a focused or top-level EditText whose text looks like a domain/URL.
         return findUrlEditText(root, depth = 0)
     }
 
@@ -126,6 +170,26 @@ class GuardAccessibilityService : AccessibilityService() {
     }
 
     companion object {
+        @Volatile
+        private var instance: GuardAccessibilityService? = null
+
+        /** Returns every currently visible interactive application package (main screen, split-screen, pop-up, PiP). */
+        fun visibleAppPackages(): Set<String> {
+            val svc = instance ?: return emptySet()
+            return runCatching {
+                svc.windows.orEmpty()
+                    .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+                    .mapNotNull { it.root?.packageName?.toString()?.takeIf { p -> p.isNotEmpty() } }
+                    .toSet()
+            }.getOrDefault(emptySet())
+        }
+
+        /** Collapses split-screen or Samsung pop-up windows back to the Home screen when Enhanced Protection is on. */
+        fun collapseToHome() {
+            val svc = instance ?: return
+            runCatching { svc.performGlobalAction(GLOBAL_ACTION_HOME) }.exceptionOrNull()
+        }
+
         private val BROWSER_URL_IDS = mapOf(
             "com.android.chrome" to listOf("com.android.chrome:id/url_bar"),
             "com.chrome.beta" to listOf("com.chrome.beta:id/url_bar"),

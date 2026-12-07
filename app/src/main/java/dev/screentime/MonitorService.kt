@@ -14,13 +14,15 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.util.Log
 
-/** Foreground service that checks the foreground app once a second and shows [BlockActivity] when a rule matches. */
+/** Foreground service that checks visible apps once a second and shows [BlockActivity] when a rule matches. */
 class MonitorService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private var lastQuery = 0L
-    private var foreground: String? = null
+    /** Tracks currently resumed packages -> timestamp of resume (supports split-screen and long motionless sessions). */
+    private val resumedPackages = linkedMapOf<String, Long>()
     private var lastShield = Pair("", 0L)
     private var lastFallbackNotifAt = 0L
     private var lastWidgetRefreshAt = 0L
@@ -44,6 +46,11 @@ class MonitorService : Service() {
             return START_NOT_STICKY
         }
         startInForeground()
+        if (intent?.action == ACTION_CHECK_NOW) {
+            // Reset caches so an expiring pass or daily limit is enforced immediately on wake.
+            usageCache = Pair(emptyMap(), 0L)
+            lastShield = Pair("", 0L)
+        }
         handler.removeCallbacks(tick)
         handler.post(tick)
         return START_STICKY
@@ -66,44 +73,97 @@ class MonitorService : Service() {
             FocusWidgetProvider.refreshAll(this)
         }
 
-        foreground = latestForeground(now.millis) ?: foreground
-        val pkg = foreground ?: return
-        if (pkg == packageName) return
+        val pm = getSystemService(PowerManager::class.java)
+        if (pm != null && !pm.isInteractive) return
+
+        // Update active foreground packages from UsageEvents AND union with live Accessibility windows.
+        updateResumedFromUsageEvents(now.millis)
+        val liveA11yPkgs = GuardAccessibilityService.visibleAppPackages()
+        val visiblePkgs: Set<String> = if (liveA11yPkgs.isNotEmpty()) {
+            // Accessibility windows are ground truth for all visible panes (including split-screen & pop-up view).
+            liveA11yPkgs
+        } else {
+            resumedPackages.keys.toSet()
+        }
+
+        // If our own BlockActivity is actively showing and no other blocked pane is visible alongside it, wait.
+        val otherVisible = visiblePkgs - packageName
+        if (otherVisible.isEmpty()) {
+            lastShield = Pair("", 0L)
+            return
+        }
 
         if (now.millis - apps.third > 60_000L) {
             apps = Triple(Store.launcherApps(this), Store.exemptApps(this), now.millis)
             essentialApps = Store.essentialApps(this)
         }
         val needsUsage = state.intentions.values.any { it.dailyMinutesLimit > 0 }
-        if (needsUsage && now.millis - usageCache.second > 15_000L) {
+        val watchingTimeLimited = otherVisible.any { (state.intentions[it]?.dailyMinutesLimit ?: 0) > 0 }
+        val refreshMs = if (watchingTimeLimited) 3_000L else 15_000L
+        if (needsUsage && now.millis - usageCache.second > refreshMs) {
             usageCache = UsageStatsHelper.todayUsageMillis(this) to now.millis
         }
         val usageMap = if (needsUsage) usageCache.first else emptyMap()
-        val shield = Rules.shield(pkg, state, now, apps.first, apps.second, usageMap, essentialApps) ?: return
 
-        // Usage events can lag; don't relaunch the shield for the same app every tick.
-        if (lastShield.first == pkg && now.millis - lastShield.second < 2_000L) return
-        lastShield = pkg to now.millis
-        val blockIntent = BlockActivity.intent(this, pkg, shield)
+        // Find any visible package that should be blocked right now.
+        var matchPkg: String? = null
+        var matchShield: Shield? = null
+        // Prefer the most recently resumed blocked app.
+        val ordered = otherVisible.sortedByDescending { resumedPackages[it] ?: 0L }
+        for (pkg in ordered) {
+            val s = Rules.shield(pkg, state, now, apps.first, apps.second, usageMap, essentialApps)
+            if (s != null) {
+                matchPkg = pkg
+                matchShield = s
+                break
+            }
+        }
+        if (matchPkg == null || matchShield == null) {
+            lastShield = Pair("", 0L)
+            return
+        }
+
+        // Don't spam-relaunch if BlockActivity is already covering the screen for this exact app.
+        val multiPane = otherVisible.size > 1 || (BlockActivity.isVisible && liveA11yPkgs.contains(matchPkg))
+        if (BlockActivity.isVisible && !multiPane && lastShield.first == matchPkg) return
+        if (lastShield.first == matchPkg && now.millis - lastShield.second < 600L) return
+
+        lastShield = matchPkg to now.millis
+        if (multiPane) GuardAccessibilityService.collapseToHome()
+        val blockIntent = BlockActivity.intent(this, matchPkg, matchShield)
         runCatching { startActivity(blockIntent) }.onFailure { err ->
             Log.w("ScreenTime", "Background shield launch failed; falling back to notification", err)
-            postFallbackNotification(pkg, blockIntent, now.millis)
+            GuardAccessibilityService.collapseToHome()
+            postFallbackNotification(matchPkg, blockIntent, now.millis)
         }
     }
 
-    @Suppress("DEPRECATION") // MOVE_TO_FOREGROUND has the same value as ACTIVITY_RESUMED (API 29+).
-    private fun latestForeground(nowMillis: Long): String? {
-        val usm = getSystemService(UsageStatsManager::class.java) ?: return null
-        val from = if (lastQuery == 0L) nowMillis - 60_000L else lastQuery - 10_000L
+    @Suppress("DEPRECATION") // MOVE_TO_FOREGROUND / MOVE_TO_BACKGROUND match ACTIVITY_RESUMED / ACTIVITY_PAUSED.
+    private fun updateResumedFromUsageEvents(nowMillis: Long) {
+        val usm = getSystemService(UsageStatsManager::class.java) ?: return
+        val from = if (lastQuery == 0L) nowMillis - 120_000L else lastQuery - 2_000L
         lastQuery = nowMillis
-        val events = usm.queryEvents(from, nowMillis)
+        val events = runCatching { usm.queryEvents(from, nowMillis) }.getOrNull() ?: return
         val e = UsageEvents.Event()
-        var latest: String? = null
         while (events.hasNextEvent()) {
             events.getNextEvent(e)
-            if (e.eventType == UsageEvents.Event.MOVE_TO_FOREGROUND) latest = e.packageName
+            val pkg = e.packageName ?: continue
+            if (pkg in TRANSIENT_OVERLAY_PKGS) continue
+            when (e.eventType) {
+                UsageEvents.Event.MOVE_TO_FOREGROUND -> {
+                    resumedPackages[pkg] = e.timeStamp
+                }
+                UsageEvents.Event.MOVE_TO_BACKGROUND,
+                UsageEvents.Event.ACTIVITY_STOPPED,
+                -> {
+                    val resumedAt = resumedPackages[pkg] ?: 0L
+                    if (e.timeStamp >= resumedAt) resumedPackages.remove(pkg)
+                }
+                UsageEvents.Event.SCREEN_NON_INTERACTIVE -> {
+                    resumedPackages.clear()
+                }
+            }
         }
-        return latest
     }
 
     private fun statusText(state: State, now: Now): String = when {
@@ -174,8 +234,18 @@ class MonitorService : Service() {
         private const val ID = 1
         private const val ALERT_ID = 2
         private const val ACTION_STOP = "dev.screentime.STOP"
+        private const val ACTION_CHECK_NOW = "dev.screentime.CHECK_NOW"
+
+        /** System overlays/keyboards that briefly gain focus without leaving the underlying app. */
+        private val TRANSIENT_OVERLAY_PKGS = setOf(
+            "com.android.systemui",
+            "com.samsung.android.honeyboard",
+            "com.google.android.inputmethod.latin",
+            "com.samsung.android.app.cocktailbarservice",
+        )
 
         fun start(ctx: Context) = ctx.startForegroundService(Intent(ctx, MonitorService::class.java))
+        fun checkNow(ctx: Context) = ctx.startForegroundService(Intent(ctx, MonitorService::class.java).setAction(ACTION_CHECK_NOW))
         fun stop(ctx: Context) = ctx.startService(Intent(ctx, MonitorService::class.java).setAction(ACTION_STOP))
     }
 }
